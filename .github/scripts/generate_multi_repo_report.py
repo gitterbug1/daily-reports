@@ -377,7 +377,7 @@ def _ayah_cell(ayah_key: str, url: str | None) -> str:
 
 def generate_repo_html(repo: str, section_id: str) -> str:
     display_name = get_repo_display_name(repo)
-    runs = get_workflow_runs(repo)
+    runs = [run for run in get_workflow_runs(repo) if not is_animated_run(run)]
 
     if not runs:
         return f'<div class="repo-section"><h2>{display_name}</h2><p class="no-data">No workflow runs found.</p></div>'
@@ -524,7 +524,7 @@ def _mqq_token_cell(platform: dict) -> str:
 
 def fetch_mqq_entries(hours: int = 168) -> List[Dict]:
     """Pull MQQ UPLOAD_EVENT entries from the MQQ-Autopost repo's recent workflow logs."""
-    runs = get_workflow_runs(MQQ_REPO, hours=hours)
+    runs = [run for run in get_workflow_runs(MQQ_REPO, hours=hours) if not is_animated_run(run)]
     entries: List[Dict] = []
     seen = set()
     for run in runs:
@@ -616,6 +616,123 @@ Show more ({total - 3} more entries)
 '''
 
 
+# New section: animated tafsir
+ANIMATED_WORKFLOW = "animated-tafsir.yml"
+ANIMATED_PREFIX = "ANIMATED_TAFSIR_EVENT "
+ANIMATED_TARGETS = (
+    ("iwilllearnenglishquran/learnenglishqurandaily", "Learn English Quran Daily", ("youtube", "facebook")),
+    ("myquranquest-gh/MQQ-Autopost", "My Quran Quest", ("youtube", "instagram", "facebook")),
+)
+ANIMATED_STATUSES = {"published", "already_published", "failed", "skipped"}
+PUBLIC_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
+
+
+def is_animated_run(run):
+    return str(run.get("path", "")).split("@", 1)[0].rsplit("/", 1)[-1] == ANIMATED_WORKFLOW
+
+
+def get_animated_runs(repo, hours=168):
+    url = f"https://api.github.com/repos/{repo}/actions/workflows/{ANIMATED_WORKFLOW}/runs"
+    since = (now_utc() - timedelta(hours=hours)).isoformat()
+    try:
+        response = requests.get(url, headers=headers, params={"created": f">={since}", "per_page": 100}, timeout=15)
+        response.raise_for_status()
+        return response.json().get("workflow_runs", [])
+    except Exception:
+        # Do not print raw API errors/URLs to the publicly deployed report.
+        return None
+
+
+def public_post_url(platform, event):
+    # Reconstruct links from validated public IDs; don't publish arbitrary input URLs or queries.
+    post_id = event.get("post_id")
+    if not isinstance(post_id, str) or not PUBLIC_ID_RE.fullmatch(post_id):
+        return ""
+    if platform == "youtube" and re.fullmatch(r"[A-Za-z0-9_-]{11}", post_id):
+        return f"https://www.youtube.com/watch?v={post_id}"
+    if platform == "facebook" and re.fullmatch(r"[0-9]+(?:_[0-9]+)?", post_id):
+        return f"https://www.facebook.com/{post_id}"
+    # Instagram Graph IDs are numeric media IDs, not permalink shortcodes.
+    shortcode = event.get("shortcode")
+    if platform == "instagram" and isinstance(shortcode, str) and re.fullmatch(r"[A-Za-z0-9_-]{5,32}", shortcode):
+        return f"https://www.instagram.com/reel/{shortcode}/"
+    return ""
+
+
+def parse_animated_events(logs, platforms):
+    events = {}
+    for line in logs.splitlines():
+        index = line.find(ANIMATED_PREFIX)
+        if index < 0:
+            continue
+        try:
+            event = json.loads(line[index + len(ANIMATED_PREFIX):].strip())
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        platform, episode, status = (event.get(k) for k in ("platform", "episode", "status"))
+        if (not isinstance(platform, str) or platform not in platforms
+                or not isinstance(episode, str) or not PUBLIC_ID_RE.fullmatch(episode)
+                or not isinstance(status, str) or status not in ANIMATED_STATUSES):
+            continue
+        # GitHub logs can replay events; only retain validated fields.
+        safe = {"platform": platform, "episode": episode, "status": status}
+        post_id = event.get("post_id")
+        if isinstance(post_id, str) and PUBLIC_ID_RE.fullmatch(post_id):
+            safe["post_id"] = post_id
+        posted_at = event.get("posted_at")
+        if isinstance(posted_at, str) and parse_iso_datetime(posted_at):
+            safe["posted_at"] = posted_at
+        shortcode = event.get("shortcode")
+        if isinstance(shortcode, str) and re.fullmatch(r"[A-Za-z0-9_-]{5,32}", shortcode):
+            safe["shortcode"] = shortcode
+        events[(episode, platform)] = safe
+    return events
+
+
+def generate_animated_html():
+    from html import escape
+    sections = []
+    for repo, name, platforms in ANIMATED_TARGETS:
+        runs = get_animated_runs(repo)
+        if runs is None:
+            body = '<p class="no-data">Workflow unavailable or not accessible to reporting token.</p>'
+        elif not runs:
+            body = '<p class="no-data">No animated tafsir runs in the last 7 days.</p>'
+        else:
+            rows = []
+            for run in runs[:30]:
+                run_id = run.get("id")
+                if not isinstance(run_id, int):
+                    continue
+                events = {}
+                for job in get_jobs_for_run(repo, run_id):
+                    job_id = job.get("id")
+                    if isinstance(job_id, int):
+                        events.update(parse_animated_events(get_job_logs(repo, job_id), platforms))
+                episodes = sorted({episode for episode, _ in events}) or ["—"]
+                for episode in episodes:
+                    for platform in platforms:
+                        event = events.get((episode, platform), {})
+                        state = event.get("status", "unknown")
+                        tag = "success" if state in ("published", "already_published") else "failed" if state == "failed" else "unknown"
+                        label = {"published": "PUBLISHED", "already_published": "ALREADY PUBLISHED", "failed": "FAILED", "skipped": "SKIPPED", "unknown": "NO RESULT"}.get(state, "NO RESULT")
+                        posted = to_ist_label(event.get("posted_at")) if event.get("posted_at") else "—"
+                        post_id = event.get("post_id", "—")
+                        safe_url = public_post_url(platform, event) if state in ("published", "already_published") else ""
+                        post = escape(post_id)
+                        if safe_url:
+                            post = f'<a class="run-link" target="_blank" rel="noopener" href="{escape(safe_url, quote=True)}">{post}</a>'
+                        run_label = escape(str(run.get("run_number", run_id)))
+                        run_state = escape(str(run.get("conclusion") or run.get("status") or "unknown"))
+                        rows.append(f'<tr><td class="run-num">#{run_label}</td><td>{escape(episode)}</td><td>{escape(platform.title())}</td><td><span class="badge {tag}">{label}</span></td><td class="date">{escape(posted)}</td><td>{post}</td><td><a class="run-link" target="_blank" rel="noopener" href="https://github.com/{repo}/actions/runs/{run_id}">{run_state}</a></td></tr>')
+            body = '<div class="table-wrapper"><table><thead><tr><th>Run</th><th>Episode</th><th>Platform</th><th>Result</th><th>Posted (IST)</th><th>Post ID / Link</th><th>Workflow</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
+        sections.append(f'<div class="repo-section"><h2>Animated Quran Tafsir · {escape(name)}</h2>{body}</div>')
+    return "".join(sections)
+
+
+
 def generate_html_report():
     generated_at = now_utc().strftime("%Y-%m-%d %H:%M UTC")
     latest_report_run = _workflow_status_meta(get_latest_workflow_run(REPORT_REPO, REPORT_WORKFLOW_FILE))
@@ -625,6 +742,7 @@ def generate_html_report():
         sections += generate_repo_html(repo, f"repo-{i}")
 
     sections += generate_mqq_reel_html()
+    sections += generate_animated_html()
 
     return f'''<!DOCTYPE html>
 <html lang="en">
