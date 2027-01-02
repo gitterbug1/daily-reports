@@ -92,12 +92,13 @@ def get_job_logs(repo: str, job_id: int) -> str:
     try:
         response = requests.get(url, headers=headers, timeout=20)
         if response.status_code != 200:
+            print(f"Job log unavailable for {repo} job {job_id}: HTTP {response.status_code}")
             return ""
 
         content = response.content
         if content.startswith(b"PK"):
             with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                return "".join(
+                return "\n".join(
                     archive.read(file_name).decode("utf-8", errors="ignore")
                     for file_name in archive.namelist()
                 )
@@ -662,11 +663,13 @@ def public_post_url(platform, event):
 def parse_animated_events(logs, platforms):
     events = {}
     for line in logs.splitlines():
+        line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
         index = line.find(ANIMATED_PREFIX)
         if index < 0:
             continue
         try:
-            event = json.loads(line[index + len(ANIMATED_PREFIX):].strip())
+            payload = line[index + len(ANIMATED_PREFIX):].strip()
+            event, _ = json.JSONDecoder().raw_decode(payload)
         except (ValueError, TypeError):
             continue
         if not isinstance(event, dict):
@@ -679,7 +682,9 @@ def parse_animated_events(logs, platforms):
         # GitHub logs can replay events; only retain validated fields.
         safe = {"platform": platform, "episode": episode, "status": status}
         post_id = event.get("post_id")
-        if isinstance(post_id, str) and PUBLIC_ID_RE.fullmatch(post_id):
+        if isinstance(post_id, int) and not isinstance(post_id, bool):
+            post_id = str(post_id)
+        if isinstance(post_id, str) and ((platform == "youtube" and re.fullmatch(r"[A-Za-z0-9_-]{11}", post_id)) or (platform in ("instagram", "facebook") and re.fullmatch(r"[0-9]{1,24}(?:_[0-9]{1,24})?", post_id))):
             safe["post_id"] = post_id
         posted_at = event.get("posted_at")
         if isinstance(posted_at, str) and parse_iso_datetime(posted_at):
@@ -689,6 +694,68 @@ def parse_animated_events(logs, platforms):
             safe["shortcode"] = shortcode
         events[(episode, platform)] = safe
     return events
+
+
+def fetch_animated_state(repo, platforms):
+    """Published ledger is persisted before log emission; independent fallback if logs unavailable."""
+    url = f"https://api.github.com/repos/{repo}/contents/animated_tafsir_state.json"
+    try:
+        response = requests.get(url, headers={**headers, "Accept": "application/vnd.github.raw+json"}, params={"ref": "main"}, timeout=15)
+        if response.status_code != 200:
+            print(f"Animated state unavailable for {repo}: HTTP {response.status_code}")
+            return None
+        state = response.json()
+        if isinstance(state, dict) and state.get("encoding") == "base64" and isinstance(state.get("content"), str):
+            import base64
+            state = json.loads(base64.b64decode(state["content"]))
+        if not isinstance(state, dict):
+            return None
+        entries = []
+        for platform in platforms:
+            records = state.get(platform, {})
+            if not isinstance(records, dict):
+                continue
+            for n, record in records.items():
+                if not isinstance(record, dict) or not isinstance(n, str) or not n.isdigit() or not 0 <= int(n) <= 58:
+                    continue
+                expected = "001_001-007" if int(n) == 0 else f"002_{(int(n)-1)*5+1:03d}-{min(int(n)*5,286):03d}"
+                if record.get("episode") != expected:
+                    continue
+                if record.get("status") == "inflight":
+                    started = record.get("started_at")
+                    entries.append({"episode": expected, "platform": platform, "status": "inflight", "posted_at": started if isinstance(started, str) and parse_iso_datetime(started) else ""})
+                    continue
+                if record.get("status") not in ("published", "already_published"):
+                    continue
+                candidate = {**record, "platform": platform}
+                parsed = parse_animated_events(ANIMATED_PREFIX + json.dumps(candidate), platforms)
+                valid = parsed.get((expected, platform))
+                if valid and valid.get("posted_at") and valid.get("post_id"):
+                    entries.append(valid)
+        return sorted(entries, key=lambda x: x["posted_at"], reverse=True)
+    except Exception as exc:
+        print(f"Animated state unavailable for {repo}: {type(exc).__name__}")
+        return None
+
+
+def animated_ledger_html(repo, platforms):
+    from html import escape
+    entries = fetch_animated_state(repo, platforms)
+    if entries is None:
+        return '<p class="no-data">Verified publication ledger unavailable.</p>'
+    if not entries:
+        return '<p class="no-data">No verified publication records yet.</p>'
+    rows = []
+    for event in entries:
+        platform = event["platform"]
+        safe_url = public_post_url(platform, event)
+        post = escape(event.get("post_id", "—"))
+        if safe_url:
+            post = f'<a class="run-link" target="_blank" rel="noopener" href="{escape(safe_url, quote=True)}">{post}</a>'
+        label = {"published": "PUBLISHED", "already_published": "ALREADY PUBLISHED", "inflight": "BLOCKED / UNVERIFIED"}[event["status"]]
+        tag = "unknown" if event["status"] == "inflight" else "success"
+        rows.append(f'<tr><td>{escape(event["episode"])}</td><td>{escape(platform.title())}</td><td><span class="badge {tag}">{label}</span></td><td class="date">{escape(to_ist_label(event["posted_at"]))}</td><td>{post}</td></tr>')
+    return '<h3>Publication records (persistent ledger)</h3><div class="table-wrapper"><table><thead><tr><th>Episode</th><th>Platform</th><th>Result</th><th>Posted / started (IST)</th><th>Post ID / Link</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div><p class="no-data">Published records are verified by the posting workflow. Blocked / unverified records are not counted as published. Workflow runs below are reported independently.</p><h3>Recent workflow runs</h3>'
 
 
 def generate_animated_html():
@@ -707,10 +774,17 @@ def generate_animated_html():
                 if not isinstance(run_id, int):
                     continue
                 events = {}
-                for job in get_jobs_for_run(repo, run_id):
+                jobs = get_jobs_for_run(repo, run_id)
+                retrieved = 0
+                candidates = 0
+                for job in jobs:
                     job_id = job.get("id")
-                    if isinstance(job_id, int):
-                        events.update(parse_animated_events(get_job_logs(repo, job_id), platforms))
+                    if str(job_id).isdigit():
+                        logs = get_job_logs(repo, int(job_id))
+                        retrieved += bool(logs)
+                        candidates += logs.count(ANIMATED_PREFIX)
+                        events.update(parse_animated_events(logs, platforms))
+                print(f"Animated logs {repo} run {run_id}: jobs={len(jobs)}, retrieved={retrieved}, marker_occurrences={candidates}, valid_events={len(events)}")
                 episodes = sorted({episode for episode, _ in events}) or ["—"]
                 for episode in episodes:
                     for platform in platforms:
@@ -728,7 +802,8 @@ def generate_animated_html():
                         run_state = escape(str(run.get("conclusion") or run.get("status") or "unknown"))
                         rows.append(f'<tr><td class="run-num">#{run_label}</td><td>{escape(episode)}</td><td>{escape(platform.title())}</td><td><span class="badge {tag}">{label}</span></td><td class="date">{escape(posted)}</td><td>{post}</td><td><a class="run-link" target="_blank" rel="noopener" href="https://github.com/{repo}/actions/runs/{run_id}">{run_state}</a></td></tr>')
             body = '<div class="table-wrapper"><table><thead><tr><th>Run</th><th>Episode</th><th>Platform</th><th>Result</th><th>Posted (IST)</th><th>Post ID / Link</th><th>Workflow</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
-        sections.append(f'<div class="repo-section"><h2>Animated Quran Tafsir · {escape(name)}</h2>{body}</div>')
+        ledger = animated_ledger_html(repo, platforms)
+        sections.append(f'<div class="repo-section"><h2>Animated Quran Tafsir · {escape(name)}</h2>{ledger}{body}</div>')
     return "".join(sections)
 
 
